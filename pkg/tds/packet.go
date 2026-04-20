@@ -232,8 +232,13 @@ func (p *LoginPacket) Marshal() []byte {
 	database := encodeUTF16LE(p.Database)
 	atchDBFile := encodeUTF16LE(p.AtchDBFile)
 
-	// Fixed header size
-	headerSize := 94 // Base login header without variable data
+	// Use TDS 7.1 fixed-header layout (86 bytes): ends at AtchDBFile
+	// offset/length. Matches impacket's TDS_LOGIN struct and what SQL
+	// Server expects when the claimed TDSVersion is 0x71000001. The
+	// earlier 94-byte layout (ChangePassword + SSPILong tail) works for
+	// NTLM but causes MSSQL to RST mid-LOGIN7 on Kerberos auth because
+	// the server mis-parses the Kerberos SSPI blob.
+	headerSize := 86
 
 	// Calculate offsets
 	offset := uint16(headerSize)
@@ -337,13 +342,6 @@ func (p *LoginPacket) Marshal() []byte {
 	// AtchDBFile
 	binary.LittleEndian.PutUint16(buf[82:84], atchDBFileOffset)
 	binary.LittleEndian.PutUint16(buf[84:86], uint16(len(atchDBFile)/2))
-
-	// Change password (not implemented)
-	binary.LittleEndian.PutUint16(buf[86:88], 0)
-	binary.LittleEndian.PutUint16(buf[88:90], 0)
-
-	// SSPI long
-	binary.LittleEndian.PutUint32(buf[90:94], 0)
 
 	// Variable data
 	dataOffset := headerSize

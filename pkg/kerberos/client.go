@@ -23,11 +23,13 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
 	"github.com/jcmturner/gokrb5/v8/config"
 	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/gssapi"
+	"github.com/jcmturner/gokrb5/v8/iana/nametype"
 	"github.com/jcmturner/gokrb5/v8/keytab"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"github.com/jcmturner/gokrb5/v8/types"
@@ -108,6 +110,10 @@ func NewClientFromSession(creds *session.Credentials, target session.Target, dcI
   default_realm = %s
   dns_lookup_realm = false
   dns_lookup_kdc = false
+  default_tgs_enctypes = rc4-hmac aes256-cts-hmac-sha1-96 aes128-cts-hmac-sha1-96
+  default_tkt_enctypes = rc4-hmac aes256-cts-hmac-sha1-96 aes128-cts-hmac-sha1-96
+  permitted_enctypes = rc4-hmac aes256-cts-hmac-sha1-96 aes128-cts-hmac-sha1-96
+  allow_weak_crypto = true
 [realms]
   %s = {
     kdc = %s:88
@@ -117,6 +123,21 @@ func NewClientFromSession(creds *session.Credentials, target session.Target, dcI
 			if err != nil {
 				return nil, fmt.Errorf("failed to create krb5 config: %v", err)
 			}
+			// Force RC4 first in enctype preferences for MSSQL services that
+			// advertise AES256 via KDC but whose service principal in AD only
+			// holds RC4 keys (GOAD/unpatched SQL Server setups). See impacket
+			// tds.py which explicitly falls back to RC4 on ETYPE_NOSUPP.
+			cfg.LibDefaults.DefaultTGSEnctypeIDs = []int32{23, 18, 17}
+			cfg.LibDefaults.DefaultTktEnctypeIDs = []int32{23, 18, 17}
+			cfg.LibDefaults.PermittedEnctypeIDs = []int32{23, 18, 17}
+			cfg.LibDefaults.AllowWeakCrypto = true
+			// Match impacket's TGS-REQ kdc-options = 0x40810010 so the KDC
+			// returns a service ticket with identical flags/PAC layout.
+			// forwardable+canonicalize flip flags in EncTicketPart; missing
+			// them has been observed to make MSSQL reject the ticket.
+			cfg.LibDefaults.Forwardable = true
+			cfg.LibDefaults.Canonicalize = true
+			cfg.LibDefaults.RenewLifetime = 7 * 24 * time.Hour
 
 			krbClient := &Client{
 				cfg:      cfg,
@@ -633,13 +654,51 @@ func GetAPReq(spn, username, password, domain, hashes, aesKey, kdcHost string, c
 	}
 	_ = key // Session key not needed for MSSQL
 
-	// Wrap in SPNEGO
-	spnegoToken, err := wrapSPNEGOToken(apReq)
+	// Wrap in SPNEGO NegTokenInit with the raw AP-REQ as the mechToken.
+	// Matches impacket's impacket/tds.py which does NOT wrap the AP-REQ in
+	// a GSSAPI InitialContextToken (the `60 ... 06 09 2a 86 48 86 f7 ...
+	// 01 00 <apreq>` structure). SQL Server's SPNEGO consumer expects the
+	// mechToken OCTET STRING content to be the raw KRB5 AP-REQ
+	// (`6e 82 ...`). Double-wrapping causes it to fail SPNEGO parsing and
+	// reset the LOGIN7 connection mid-stream.
+	spnegoToken, err := wrapSPNEGORawMechToken(apReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to wrap in SPNEGO: %v", err)
 	}
 
 	return spnegoToken, nil
+}
+
+// wrapSPNEGORawMechToken builds a SPNEGO NegTokenInit carrying the raw
+// Kerberos V5 AP-REQ as its mechToken, matching Microsoft's wire format
+// (and impacket's tds.py layout). Unlike wrapSPNEGOToken, no GSSAPI
+// InitialContextToken is inserted between the OCTET STRING and the
+// AP-REQ bytes.
+func wrapSPNEGORawMechToken(apReq []byte) ([]byte, error) {
+	msKrb5OID, err := asn1.Marshal(oidMSKRB5)
+	if err != nil {
+		return nil, err
+	}
+	mechTypes := wrapASN1Sequence(msKrb5OID)
+	mechTypesCtx := wrapASN1Context(0, mechTypes)
+
+	mechTokenOctet := wrapASN1OctetString(apReq)
+	mechTokenCtx := wrapASN1Context(2, mechTokenOctet)
+
+	body := bytes.NewBuffer(nil)
+	body.Write(mechTypesCtx)
+	body.Write(mechTokenCtx)
+	negTokenInitSeq := wrapASN1Sequence(body.Bytes())
+	negToken := wrapASN1Context(0, negTokenInitSeq)
+
+	spnegoOID, err := asn1.Marshal(oidSPNEGO)
+	if err != nil {
+		return nil, err
+	}
+	buf := bytes.NewBuffer(nil)
+	buf.Write(spnegoOID)
+	buf.Write(negToken)
+	return wrapASN1Application(buf.Bytes()), nil
 }
 
 // GenerateAPReqWithBinding creates an AP-REQ with optional channel binding.
@@ -682,22 +741,61 @@ func (c *Client) GenerateAPReqWithBinding(spn string, channelBinding []byte) ([]
 		return nil, types.EncryptionKey{}, fmt.Errorf("failed to create authenticator: %v", err)
 	}
 
-	// GSSAPI checksum flags with optional channel binding
-	// GSS_C_REPLAY_FLAG = 4, GSS_C_SEQUENCE_FLAG = 8
-	flags := 4 | 8
-	var bnd []byte
+	// impacket lowercases crealm in the MSSQL AP-REQ authenticator (the
+	// value derives from the cmdline domain argument, typed lowercase).
+	// gokrb5 mirrors the uppercased ccache realm. Matching impacket here
+	// rules out crealm-case as a cause of MSSQL RST-after-LOGIN7.
+	auth.CRealm = strings.ToLower(auth.CRealm)
+
+	// gokrb5's NewAuthenticator populates SeqNumber with a random int64.
+	// impacket's MSSQL flow omits the SeqNumber entirely. Clearing it lets
+	// gofork's asn1 marshaller skip the optional tag (it omits zero-valued
+	// optional fields with no default), matching impacket on the wire.
+	auth.SeqNumber = 0
+
+	// Match impacket's MSSQL Kerberos flow (impacket/tds.py setupLogin):
+	// build the Authenticator WITHOUT a GSSAPI checksum field. MSSQL with
+	// Extended Protection for Authentication rejects (RSTs mid-LOGIN7) when
+	// the AP-REQ authenticator carries a mismatched GSSAPI cksum, and SQL
+	// Server does not require one for non-delegated Kerberos logins.
+	// Channel binding is threaded through only when the caller explicitly
+	// provides one; otherwise the Authenticator has no cksum at all.
 	if len(channelBinding) > 0 {
-		bnd = channelBinding
+		// GSS_C_REPLAY | GSS_C_SEQUENCE | GSS_C_INTEG | GSS_C_CONF | GSS_C_MUTUAL
+		flags := 0x02 | 0x04 | 0x08 | 0x10 | 0x20
+		auth.Cksum = types.Checksum{
+			CksumType: 0x8003, // GSSAPI
+			Checksum:  buildGSSAPIChecksum(16, channelBinding, flags),
+		}
 	}
-	auth.Cksum = types.Checksum{
-		CksumType: 0x8003, // GSSAPI
-		Checksum:  buildGSSAPIChecksum(16, bnd, flags),
+
+	if build.Debug {
+		if ab, merr := auth.Marshal(); merr == nil {
+			fmt.Printf("[D] Kerberos: our authenticator plaintext (%d bytes): %x\n", len(ab), ab)
+		}
+	}
+
+	// SQL Server registers its SPN as NT_SRV_INST (name-type 2). gokrb5's
+	// TGSExchange.GetServiceTicket hardcodes NT_PRINCIPAL (name-type 1) on
+	// the TGS-REQ, so the resulting Ticket carries sname name-type 1. The
+	// cleartext sname of the Ticket is surfaced to the service; MSSQL
+	// compares it against its registered SPN and RSTs LOGIN7 when the
+	// types disagree. Rewriting the field here matches impacket's flow.
+	if tkt.SName.NameType != nametype.KRB_NT_SRV_INST {
+		tkt.SName.NameType = nametype.KRB_NT_SRV_INST
 	}
 
 	apReq, err := messages.NewAPReq(*tkt, key, auth)
 	if err != nil {
 		return nil, types.EncryptionKey{}, fmt.Errorf("failed to create AP-REQ: %v", err)
 	}
+
+	// impacket's MSSQL Kerberos flow omits the KVNO field from the
+	// authenticator's EncryptedData. gokrb5 populates it from the ticket's
+	// EncPart.KVNO. Clearing it makes gofork's asn1 marshaller drop the
+	// optional tag (zero-valued optional without a default is omitted),
+	// shrinking the AP-REQ to match impacket byte-for-byte.
+	apReq.EncryptedAuthenticator.KVNO = 0
 
 	b, err := apReq.Marshal()
 	if err != nil {
