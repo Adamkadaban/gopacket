@@ -16,12 +16,17 @@ package tds
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"math/rand"
 	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -30,6 +35,8 @@ import (
 	"gopacket/pkg/ntlm"
 	"gopacket/pkg/transport"
 )
+
+func hexDump(b []byte) string { return hex.Dump(b) }
 
 // Client represents a TDS/MSSQL client
 type Client struct {
@@ -40,9 +47,17 @@ type Client struct {
 	port       int
 
 	// TLS state
-	useTLS     bool
-	tlsUnique  []byte
-	encryptOff bool // server said ENCRYPT_OFF (TLS only for LOGIN7)
+	useTLS    bool
+	tlsUnique []byte
+	// tlsEndpointHash holds the tls-server-end-point channel-binding
+	// application data per RFC 5929 §4, computed from the server's leaf
+	// TLS certificate after the handshake completes. MSSQL enforces
+	// Extended Protection for Authentication using this binding rather
+	// than tls-unique; without it, the server RSTs mid-LOGIN7 when the
+	// client presents a Kerberos AP-REQ whose authenticator checksum
+	// asserts channel binding.
+	tlsEndpointHash []byte
+	encryptOff      bool // server said ENCRYPT_OFF (TLS only for LOGIN7)
 
 	// Session state
 	currentDB string
@@ -230,6 +245,7 @@ func (c *Client) setupTLS() error {
 	// Get tls-unique for channel binding
 	state := c.tlsConn.ConnectionState()
 	c.tlsUnique = state.TLSUnique
+	c.tlsEndpointHash = computeTLSServerEndPoint(state)
 	c.useTLS = true
 
 	return nil
@@ -241,6 +257,18 @@ func (c *Client) setupTLSInband() error {
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS10,
 		MaxVersion:         tls.VersionTLS12,
+		// SQL Server's LOGIN7 SSPI parser requires the full LOGIN7 packet
+		// in a single TLS record. Go's default dynamic record sizing
+		// splits the first write into two records (small + large) to
+		// reduce TLS handshake latency; MSSQL RSTs when LOGIN7 arrives
+		// fragmented. Disable dynamic sizing so writes map 1:1 to TLS
+		// records up to maxPlaintext (16384 bytes).
+		DynamicRecordSizingDisabled: true,
+	}
+	if path := os.Getenv("SSLKEYLOGFILE"); path != "" {
+		if f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
+			config.KeyLogWriter = f
+		}
 	}
 
 	// Create a wrapper that encapsulates TLS in TDS packets during handshake
@@ -264,6 +292,7 @@ func (c *Client) setupTLSInband() error {
 
 	state := c.tlsConn.ConnectionState()
 	c.tlsUnique = state.TLSUnique
+	c.tlsEndpointHash = computeTLSServerEndPoint(state)
 	c.useTLS = true
 
 	return nil
@@ -368,18 +397,30 @@ func (t *tdsTransport) SetWriteDeadline(time time.Time) error {
 	return t.conn.SetWriteDeadline(time)
 }
 
-// generateCBT generates Channel Binding Token from tls-unique
+// generateCBT generates the GSS-API channel-binding token MSSQL expects
+// for Extended Protection for Authentication. Per MS-TDS (and aligning
+// with Microsoft's NTLM/Kerberos EPA behaviour), the binding application
+// data is "tls-server-end-point:<hash(peer-cert)>" per RFC 5929 §4, not
+// the "tls-unique" binding. The returned MD5 digest is the 16-byte CBT
+// value embedded in NTLM AV_CHANNEL_BINDINGS or wrapped into the
+// Kerberos AP-REQ authenticator checksum.
+//
+// Sending "tls-unique" here causes SQL Server with EPA enabled to reset
+// the connection mid-LOGIN7 when a Kerberos AP-REQ arrives, because the
+// authenticator checksum the client signs does not match what the
+// server derives from its own certificate.
 func (c *Client) generateCBT() []byte {
-	if len(c.tlsUnique) == 0 {
+	if len(c.tlsEndpointHash) == 0 {
 		return nil
 	}
 
-	// gss_channel_bindings_struct
-	appData := append([]byte("tls-unique:"), c.tlsUnique...)
+	// gss_channel_bindings_struct: initiator addr (8), acceptor addr (8),
+	// uint32 LE appData length, appData.
+	appData := append([]byte("tls-server-end-point:"), c.tlsEndpointHash...)
 	appDataLen := make([]byte, 4)
 	binary.LittleEndian.PutUint32(appDataLen, uint32(len(appData)))
 
-	channelBinding := make([]byte, 0, 32+len(appData))
+	channelBinding := make([]byte, 0, 20+len(appData))
 	channelBinding = append(channelBinding, make([]byte, 8)...) // initiator address
 	channelBinding = append(channelBinding, make([]byte, 8)...) // acceptor address
 	channelBinding = append(channelBinding, appDataLen...)
@@ -387,6 +428,32 @@ func (c *Client) generateCBT() []byte {
 
 	hash := md5.Sum(channelBinding)
 	return hash[:]
+}
+
+// computeTLSServerEndPoint derives the RFC 5929 tls-server-end-point
+// binding value from a completed TLS handshake. The digest algorithm is
+// SHA-256 for certs signed with MD5/SHA-1/SHA-256, SHA-384 for SHA-384
+// certs, and SHA-512 for SHA-512 certs (RFC 5929 §4.1). Returns nil if
+// no peer certificate is available.
+func computeTLSServerEndPoint(state tls.ConnectionState) []byte {
+	if len(state.PeerCertificates) == 0 {
+		return nil
+	}
+	cert := state.PeerCertificates[0]
+	switch cert.SignatureAlgorithm {
+	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
+		sum := sha512.Sum384(cert.Raw)
+		return sum[:]
+	case x509.SHA512WithRSA, x509.ECDSAWithSHA512, x509.SHA512WithRSAPSS:
+		sum := sha512.Sum512(cert.Raw)
+		return sum[:]
+	default:
+		// SHA-256 default covers MD5 / SHA-1 / SHA-256 signed certs and
+		// any unrecognised algorithm; RFC 5929 mandates SHA-256 as the
+		// floor for tls-server-end-point.
+		sum := sha256.Sum256(cert.Raw)
+		return sum[:]
+	}
 }
 
 // Login authenticates with SQL Server using SQL or Windows authentication
@@ -533,14 +600,27 @@ func (c *Client) KerberosLogin(database, username, password, domain string, hash
 		}
 	}
 
-	// Get Kerberos ticket
+	// Get Kerberos ticket. Pass no channel binding by default: MSSQL only
+	// requires a GSSAPI cksum with channel bindings when the server has
+	// Extended Protection for Authentication enforced. For the common
+	// "EPA=Allowed" configuration (impacket's default path) sending an
+	// AP-REQ authenticator without a cksum succeeds. When EPA is enforced
+	// callers must surface the tls-server-end-point binding; the helper
+	// below (generateCBT) computes it from the captured TLS state.
 	spn := fmt.Sprintf("MSSQLSvc/%s:%d", c.remoteName, c.port)
-	apReq, err := kerberos.GetAPReq(spn, username, password, domain, hashes, aesKey, kdcHost, c.generateCBT())
+	apReq, err := kerberos.GetAPReq(spn, username, password, domain, hashes, aesKey, kdcHost, nil)
 	if err != nil {
 		return fmt.Errorf("Kerberos authentication failed: %v", err)
 	}
 
-	// Build login packet
+	// Build login packet.
+	//
+	// impacket's MSSQL Kerberos flow sends LOGIN7 with Database="" and
+	// relies on the server's per-login default (typically "master").
+	// Advertising a specific Database here is legal per MS-TDS but the
+	// Kerberos pathway on SQL Server 2019+ RSTs mid-LOGIN7 when the
+	// combined (SSPI + Database + *) variable area doesn't match its
+	// expectations. Emulating impacket's empty Database keeps wire parity.
 	login := &LoginPacket{
 		TDSVersion:    0x71000001,
 		PacketSize:    uint32(c.packetSize),
@@ -554,13 +634,16 @@ func (c *Client) KerberosLogin(database, username, password, domain string, hash
 		CltIntName:    randomString(8),
 		SSPI:          apReq,
 	}
-
-	if database != "" {
-		login.Database = database
-	}
+	_ = database
 
 	// Send login
-	if err := c.sendTDS(TDSLogin7, login.Marshal()); err != nil {
+	loginBytes := login.Marshal()
+	if build.Debug {
+		fmt.Fprintf(os.Stderr, "[D] TDS: SPN=%q, apReq=%d bytes, login7=%d bytes\n", spn, len(apReq), len(loginBytes))
+		fmt.Fprintf(os.Stderr, "[D] TDS: login7 hex:\n%s\n", hexDump(loginBytes))
+		fmt.Fprintf(os.Stderr, "[D] TDS: apReq hex:\n%s\n", hexDump(apReq))
+	}
+	if err := c.sendTDS(TDSLogin7, loginBytes); err != nil {
 		return err
 	}
 
